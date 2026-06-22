@@ -5,7 +5,10 @@ defaults:
   - _self_
 
 #name: 'model_3robots'
-name: 'run_full'
+name: 'wujihand_mixed_v6'
+
+# mixed finetune: warm start full network from the paper's 3-robot checkpoint
+warm_start: 'ckpt/model/model_3robots.pth'
 
 seed: 42
 gpu: [0]
@@ -22,8 +25,7 @@ load_from_checkpoint: False
 log_every_n_steps: 5
 
 training:
-  max_epochs: 200
-  # max_epochs: 2
+  max_epochs: 100
 
   accumulate_grad_batches: 4 #梯度累计 单卡显存不太够
 

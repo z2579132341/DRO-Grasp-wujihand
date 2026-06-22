@@ -146,7 +146,7 @@ class PretrainingModule(pl.LightningModule):
         )
         mean_order_error = mean_order(similarity)
 
-        self.log("mean_order", mean_order_error)
+        self.log("mean_order", mean_order_error, prog_bar=True)
         self.log("loss", loss, prog_bar=True)
 
         return loss

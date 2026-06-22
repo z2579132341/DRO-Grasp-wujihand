@@ -1,26 +1,19 @@
 defaults:
-    - model.yaml
-    - dataset: cmap_dataset.yaml
-    - _self_
+  - log.yaml
+  - model.yaml
+  - dataset: cmap_dataset.yaml
+  - _self_
 
-model:  # override model.yaml
-    encoder:
-        pretrain: null
+name: 'wujihand_stage2_v6'
 
-dataset:  # override cmap_dataset.yaml
-    batch_size: 100  # total grasps of (robot, object) combination
-
-split_batch_size: 25  # limited by GPU memory
+seed: 42
 gpu: 0
-name: 'model_shadowhand'
+
+load_from_checkpoint: False
+split_batch_size: 4
+
 validate_epochs:
-    - 10
-    - 20
-    - 30
-    - 40
-#    - 50
-#    - 60
-#    - 70
-#    - 80
-#    - 90
-#    - 100
+  - 200
+
+dataset:
+  batch_size: 4

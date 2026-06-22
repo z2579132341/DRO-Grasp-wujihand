@@ -82,19 +82,13 @@ def get_link_dir(robot_name, joint_name):
         # A 组：食指 (Finger 2) - 【已确认正确】
         # ===========================================================
         if 'finger2' in joint_name:
-            if 'joint1' in joint_name:
-                return torch.tensor([0., 0., 1.]) 
-            else:
-                return torch.tensor([0., 1., 0.]) 
+            return torch.tensor([1., 0., 0.])
 
         # ===========================================================
         # B 组：中/无/小 (Finger 3, 4, 5) - 【已确认正确】
         # ===========================================================
         elif any(f in joint_name for f in ['finger3', 'finger4', 'finger5']):
-            if 'joint1' in joint_name:
-                return torch.tensor([0., 0., 1.]) 
-            else:
-                return torch.tensor([0., -1., 0.])
+            return torch.tensor([1., 0., 0.])
 
         # ===========================================================
         # C 组：大拇指 (Finger 1) - 【尝试 Z 轴】

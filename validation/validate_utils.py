@@ -1,103 +1,89 @@
 import os
 import sys
 import subprocess
-from tqdm import tqdm
-from termcolor import cprint
 import torch
-import trimesh
+from termcolor import cprint
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(ROOT_DIR)
 
-from utils.controller import controller
 
-
-def validate_depth(hand, object_name, q_list_validate, threshold=0.005, exact=True):
+def validate_isaac(
+    robot_name,
+    object_name,
+    q_batch,
+    gpu: int = 0,
+    debug_pc=None,
+    is_refinement=False,
+    retract_dist: float = 0.04
+):
     """
-    Calculate the penetration depth of predicted grasps into the object.
+    封装 Isaac Gym 子进程调用。
 
-    :param hand: HandModel()
-    :param object_name: str
-    :param q_list_validate: list, joint values to validate
-    :param threshold: float, criteria for determining success in depth
-    :param exact: bool, if false, use point cloud instead of mesh to compute (much faster with minor error)
-    :param print_info: bool, whether to print progress information
-    :return: (list<bool>, list<float>), success list & depth list
-    """
-    name = object_name.split('+')
-    if exact:
-        object_path = os.path.join(ROOT_DIR, f'data/data_urdf/object/{name[0]}/{name[1]}/{name[1]}.stl')
-        object_mesh = trimesh.load_mesh(object_path)
-    else:
-        object_path = os.path.join(ROOT_DIR, f'data/PointCloud/object/{name[0]}/{name[1]}.pt')
-        object_pc_normals = torch.load(object_path).to(hand.device)
-        object_pc = object_pc_normals[:, :3]
-        normals = object_pc_normals[:, 3:]
+    参数
+    ----
+    robot_name    : str
+    object_name   : str
+    q_batch       : Tensor [B, DOF]  待验证位姿
+    gpu           : int
+    debug_pc      : Tensor | None    可视化点云（可选）
+    is_refinement : bool
+        True  → 二次精调验证，子进程关闭触觉中断，执行完整抓取+稳定性测试。
+        False → 第一次验证，子进程开启触觉中断。
 
-    result_list = []
-    depth_list = []
-    q_list_initial = []
-    for q in q_list_validate:
-        initial_q, _ = controller(hand.robot_name, q)
-        q_list_initial.append(initial_q)
-    for q in tqdm(q_list_initial):
-        robot_pc = hand.get_transformed_links_pc(q)[:, :3]
-        if exact:
-            robot_pc = robot_pc.cpu()
-            _, distance, _ = trimesh.proximity.ProximityQuery(object_mesh).on_surface(robot_pc)
-            distance = distance[object_mesh.contains(robot_pc)]
-            depth = distance.max() if distance.size else 0.
-        else:
-            distance = torch.cdist(robot_pc, object_pc)
-            distance, index = torch.min(distance, dim=-1)
-            object_pc_indexed, normals_indexed = object_pc[index], normals[index]
-            get_sign = torch.vmap(lambda x, y: torch.where(torch.dot(x, y) >= 0, 1, -1))
-            signed_distance = distance * get_sign(robot_pc - object_pc_indexed, normals_indexed)
-            depth, _ = torch.min(signed_distance, dim=-1)
-            depth = -depth.item() if depth.item() < 0 else 0.
-
-        result_list.append(depth <= threshold)
-        depth_list.append(round(depth * 1000, 2))
-
-    return result_list, depth_list
-
-
-def validate_isaac(robot_name, object_name, q_batch, gpu: int = 0):
-    """
-    Wrap function for subprocess call (isaac_main.py) to avoid Isaac Gym GPU memory leak problem.
-
-    :param robot_name: str
-    :param object_name: str
-    :param q_batch: torch.Tensor, joint values to validate
-    :param gpu: int
-    :return: (list<bool>, list<float>), success list & info list
+    返回
+    ----
+    success   : Tensor[bool] | str("TRIGGERED")
+    isaac_ret : Tensor[q] | dict(trigger info)
     """
     os.makedirs(os.path.join(ROOT_DIR, 'tmp'), exist_ok=True)
-    q_file_path = str(os.path.join(ROOT_DIR, f'tmp/q_list_validate_{gpu}.pt'))
-    torch.save(q_batch, q_file_path)
-    batch_size = q_batch.shape[0]
+    q_file_path  = os.path.join(ROOT_DIR, f'tmp/q_list_validate_{gpu}.pt')
+    ret_file_path = os.path.join(ROOT_DIR, f'tmp/isaac_main_ret_{gpu}.pt')
+
+    # 保存位姿（及可选点云）
+    save_data = {'q_batch': q_batch.detach().cpu()}
+    if debug_pc is not None:
+        save_data['debug_pc'] = debug_pc.detach().cpu()
+    torch.save(save_data, q_file_path)
+
+    # 构建子进程命令
     args = [
         'python',
         os.path.join(ROOT_DIR, 'validation/isaac_main.py'),
-        '--mode', 'validation',
-        '--robot_name', robot_name,
+        '--mode',        'validation',
+        '--robot_name',  robot_name,
         '--object_name', object_name,
-        '--batch_size', str(batch_size),
-        '--q_file', q_file_path,
-        '--gpu', str(gpu),
-        '--use_gui'  # 这里可以改一下
+        '--batch_size',  str(q_batch.shape[0]),
+        '--q_file',      q_file_path,
+        '--gpu',         str(gpu),
+        '--retract_dist', str(retract_dist),
     ]
-    ret = subprocess.run(args, capture_output=True, text=True)
-    try:
-        ret_file_path = os.path.join(ROOT_DIR, f'tmp/isaac_main_ret_{gpu}.pt')
-        save_data = torch.load(ret_file_path)
-        success = save_data['success']
-        q_isaac = save_data['q_isaac']
-        os.remove(q_file_path)
-        os.remove(ret_file_path)
-    except FileNotFoundError as e:
-        cprint(f"Caught a ValueError: {e}", 'yellow')
-        cprint(ret.stdout.strip(), 'blue')
-        cprint(ret.stderr.strip(), 'red')
-        exit()
+    if is_refinement:
+        args.append('--disable_trigger')
+        cprint(">>> [Subprocess] 启动二次验证模式 (No-Trigger)", 'yellow')
+    else:
+        cprint(">>> [Subprocess] 启动首次验证模式 (With-Trigger)", 'cyan')
+
+    # 执行子进程（不捕获输出，让日志实时打印到终端）
+    ret = subprocess.run(args)
+
+    if ret.returncode != 0:
+        cprint(f"[错误] 子进程退出码: {ret.returncode}", 'red')
+
+    # 读取结果文件
+    if not os.path.exists(ret_file_path):
+        raise FileNotFoundError(
+            f"仿真结果文件未生成: {ret_file_path}\n"
+            f"请检查 isaac_main.py 是否正常运行。"
+        )
+
+    save_data_ret = torch.load(ret_file_path, map_location='cpu')
+    success  = save_data_ret['success']
+    q_isaac  = save_data_ret['q_isaac']
+
+    # 清理临时文件
+    for p in [q_file_path, ret_file_path]:
+        if os.path.exists(p):
+            os.remove(p)
+
     return success, q_isaac

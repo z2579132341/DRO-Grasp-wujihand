@@ -59,6 +59,10 @@ def main(cfg):
     dataloader = create_dataloader(cfg.dataset, is_train=True)
 
     network = create_network(cfg.model, mode='train')
+    if cfg.get('warm_start', None):
+        print(f"******** Warm start network from <{cfg.warm_start}> ********")
+        network.load_state_dict(
+            torch.load(os.path.join(ROOT_DIR, cfg.warm_start), map_location='cpu'))
     model = TrainingModule(
         cfg=cfg.training,
         network=network,

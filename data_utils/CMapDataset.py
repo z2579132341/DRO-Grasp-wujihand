@@ -2,7 +2,6 @@ import os
 import sys
 import json
 import math
-import hydra
 import random
 import trimesh
 import torch
@@ -12,7 +11,6 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(ROOT_DIR)
 
 from utils.hand_model import create_hand_model
-
 
 class CMapDataset(Dataset):
     def __init__(
@@ -47,14 +45,13 @@ class CMapDataset(Dataset):
         dataset_path = os.path.join(ROOT_DIR, f'data/CMapDataset_filtered/cmap_dataset.pt')
         metadata = torch.load(dataset_path)['metadata']
         self.metadata = [m for m in metadata if m[1] in self.object_names and m[2] in self.robot_names]
+        
         if not self.is_train:
             self.combination = []
             for robot_name in self.robot_names:
                 for object_name in self.object_names:
                     self.combination.append((robot_name, object_name))
             self.combination = sorted(self.combination)
-        # print(len(self.metadata))
-        # print(len(self.combination))
 
         self.object_pcs = {}
         if self.object_pc_type != 'fixed':
@@ -68,10 +65,6 @@ class CMapDataset(Dataset):
             print("!!! Using fixed object pcs !!!")
 
     def __getitem__(self, index):
-        """
-        Train: sample a batch of data
-        Validate: get (robot, object) from index, sample a batch of data
-        """
         if self.is_train:
             robot_name_batch = []
             object_name_batch = []
@@ -91,7 +84,6 @@ class CMapDataset(Dataset):
                 target_q, object_name = random.choice(metadata_robot)
                 target_q_batch.append(target_q)
                 object_name_batch.append(object_name)
-
                 robot_links_pc_batch.append(hand.links_pc)
 
                 if self.object_pc_type == 'fixed':
@@ -102,7 +94,7 @@ class CMapDataset(Dataset):
                     indices = torch.randperm(65536)[:self.num_points]
                     object_pc = self.object_pcs[object_name][indices]
                     object_pc += torch.randn(object_pc.shape) * 0.002
-                else:  # 'partial', remove 50% points
+                else:  # partial
                     indices = torch.randperm(65536)[:self.num_points * 2]
                     object_pc = self.object_pcs[object_name][indices]
                     direction = torch.randn(3)
@@ -113,40 +105,23 @@ class CMapDataset(Dataset):
                     object_pc = object_pc[indices]
 
                 object_pc_batch.append(object_pc)
-
                 robot_pc_target = hand.get_transformed_links_pc(target_q)[:, :3]
                 robot_pc_target_batch.append(robot_pc_target)
                 initial_q = hand.get_initial_q(target_q)
                 initial_q_batch.append(initial_q)
                 robot_pc_initial = hand.get_transformed_links_pc(initial_q)[:, :3]
                 robot_pc_initial_batch.append(robot_pc_initial)
-
                 dro = torch.cdist(robot_pc_target, object_pc, p=2)
                 dro_gt_batch.append(dro)
 
-            robot_pc_initial_batch = torch.stack(robot_pc_initial_batch)
-            robot_pc_target_batch = torch.stack(robot_pc_target_batch)
-            object_pc_batch = torch.stack(object_pc_batch)
-            dro_gt_batch = torch.stack(dro_gt_batch)
-
-            B, N = self.batch_size, self.num_points
-            assert robot_pc_initial_batch.shape == (B, N, 3),\
-                f"Expected: {(B, N, 3)}, Actual: {robot_pc_initial_batch.shape}"
-            assert robot_pc_target_batch.shape == (B, N, 3),\
-                f"Expected: {(B, N, 3)}, Actual: {robot_pc_target_batch.shape}"
-            assert object_pc_batch.shape == (B, N, 3),\
-                f"Expected: {(B, N, 3)}, Actual: {object_pc_batch.shape}"
-            assert dro_gt_batch.shape == (B, N, N),\
-                f"Expected: {(B, N, N)}, Actual: {dro_gt_batch.shape}"
-
             return {
-                'robot_name': robot_name_batch,  # list(len = B): str
-                'object_name': object_name_batch,  # list(len = B): str
-                'robot_links_pc': robot_links_pc_batch,  # list(len = B): dict, {link_name: (N_link, 3)}
-                'robot_pc_initial': robot_pc_initial_batch,
-                'robot_pc_target': robot_pc_target_batch,
-                'object_pc': object_pc_batch,
-                'dro_gt': dro_gt_batch,
+                'robot_name': robot_name_batch,
+                'object_name': object_name_batch,
+                'robot_links_pc': robot_links_pc_batch,
+                'robot_pc_initial': torch.stack(robot_pc_initial_batch),
+                'robot_pc_target': torch.stack(robot_pc_target_batch),
+                'object_pc': torch.stack(object_pc_batch),
+                'dro_gt': torch.stack(dro_gt_batch),
                 'initial_q': initial_q_batch,
                 'target_q': target_q_batch
             }
@@ -158,42 +133,37 @@ class CMapDataset(Dataset):
             robot_pc_batch = torch.zeros([self.batch_size, self.num_points, 3], dtype=torch.float32)
             object_pc_batch = torch.zeros([self.batch_size, self.num_points, 3], dtype=torch.float32)
 
+            # 获取 65536 点的完整点云
+            full_object_pc = self.object_pcs[object_name] 
+
             for batch_idx in range(self.batch_size):
                 initial_q = hand.get_initial_q()
                 robot_pc = hand.get_transformed_links_pc(initial_q)[:, :3]
 
                 if self.object_pc_type == 'partial':
                     indices = torch.randperm(65536)[:self.num_points * 2]
-                    object_pc = self.object_pcs[object_name][indices]
+                    temp_pc = self.object_pcs[object_name][indices]
                     direction = torch.randn(3)
                     direction = direction / torch.norm(direction)
-                    proj = object_pc @ direction
+                    proj = temp_pc @ direction
                     _, indices = torch.sort(proj)
                     indices = indices[self.num_points:]
-                    object_pc = object_pc[indices]
+                    object_pc = temp_pc[indices]
                 else:
-                    name = object_name.split('+')
-                    object_path = os.path.join(ROOT_DIR, f'data/PointCloud/object/{name[0]}/{name[1]}.pt')
-                    object_pc = torch.load(object_path)[:, :3]
+                    indices = torch.randperm(full_object_pc.shape[0])[:self.num_points]
+                    object_pc = full_object_pc[indices]
 
                 initial_q_batch[batch_idx] = initial_q
                 robot_pc_batch[batch_idx] = robot_pc
                 object_pc_batch[batch_idx] = object_pc
 
-            B, N, DOF = self.batch_size, self.num_points, len(hand.pk_chain.get_joint_parameter_names())
-            assert initial_q_batch.shape == (B, DOF), \
-                f"Expected: {(B, DOF)}, Actual: {initial_q_batch.shape}"
-            assert robot_pc_batch.shape == (B, N, 3), \
-                f"Expected: {(B, N, 3)}, Actual: {robot_pc_batch.shape}"
-            assert object_pc_batch.shape == (B, N, 3), \
-                f"Expected: {(B, N, 3)}, Actual: {object_pc_batch.shape}"
-
             return {
-                'robot_name': robot_name,  # str
-                'object_name': object_name,  # str
+                'robot_name': robot_name,
+                'object_name': object_name,
                 'initial_q': initial_q_batch,
                 'robot_pc': robot_pc_batch,
-                'object_pc': object_pc_batch
+                'object_pc': object_pc_batch, # 注意这里末尾加了逗号
+                'full_object_pc': full_object_pc 
             }
 
     def __len__(self):
@@ -202,10 +172,8 @@ class CMapDataset(Dataset):
         else:
             return len(self.combination)
 
-
 def custom_collate_fn(batch):
     return batch[0]
-
 
 def create_dataloader(cfg, is_train):
     dataset = CMapDataset(
